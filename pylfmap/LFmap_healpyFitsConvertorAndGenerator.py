@@ -1,4 +1,5 @@
 import subprocess
+import tempfile
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -64,56 +65,53 @@ def setOUTFORM():
 
 
 def main(startFrequency="30.0", endFrequency="80.0", fdelta=0.1, path="pylfmap/LFmap/"):
-
     global LFmapPath
     LFmapPath = path
-    cd_to_lfmap_folder = "cd " + LFmapPath + "; "
+    lfmap_dir = Path(path).resolve()
+    current_frequency = Decimal(str(startFrequency))
+    end_frequency = Decimal(str(endFrequency))
+    delta = Decimal(str(fdelta))
+    if not all(value.is_finite() for value in (current_frequency, end_frequency, delta)):
+        raise ValueError("Frequencies and frequency step must be finite")
+    if delta <= 0 or current_frequency > end_frequency:
+        raise ValueError("Expected a positive frequency step and start <= end")
 
-    # set starting frequency
     setStartFrequency(startFrequency)
-    # set OUTFORM to 4
     setOUTFORM()
-    # run the LFmap executable in loop
-    currentFrequency = float(startFrequency)
-    print(currentFrequency)
-    while currentFrequency <= float(endFrequency):
-        p = subprocess.run(
-            cd_to_lfmap_folder + " ./LFmap", shell=True, capture_output=True
-        )
-        print(p.stdout.decode())
-        print(p.stderr.decode())
-        currentFrequency = (
-            float(p.stdout.decode().splitlines()[1].split(" ")[-1]) + fdelta
-        )
-        fitsFileName = p.stdout.decode().splitlines()[10]
-        # convert created fits to healpy fits
-        fits2healpyFits(LFmapPath + fitsFileName)
-        increaseLFmapConfigOutFrequency(fdelta)
+    raw_dir = lfmap_dir / "fits"
+    healpy_dir = lfmap_dir / "healpyFits"
 
-    res = subprocess.run(
-        "mkdir " + LFmapPath + "/healpyFits", shell=True, capture_output=True
-    )
-    print(res.stdout.decode())
-    print(res.stderr.decode())
-    res = subprocess.run(
-        "mkdir " + LFmapPath + "/fits", shell=True, capture_output=True
-    )
-    print(res.stdout.decode())
-    print(res.stderr.decode())
-    print("Moving generated *_healpy.fits files to " + LFmapPath + "/healpyFits")
-    res = subprocess.run(
-        "mv " + LFmapPath + "*healpy.fits " + LFmapPath + "/healpyFits",
-        shell=True,
-        capture_output=True,
-    )
-    print(res.stdout.decode())
-    print(res.stderr.decode())
-    print("Moving generated *.fits files to " + LFmapPath + "/fits")
-    res = subprocess.run(
-        "mv " + LFmapPath + "LFmap*.fits " + LFmapPath + "/fits",
-        shell=True,
-        capture_output=True,
-    )
+    while current_frequency <= end_frequency:
+        # The C program writes LFmap_%.1lf.fits. Do not parse stdout line numbers.
+        raw_file = lfmap_dir / f"LFmap_{float(current_frequency):.1f}.fits"
+        healpy_file = raw_file.with_name(raw_file.stem + "_healpy.fits")
+
+        # A previous interrupted run may have left files in the executable directory.
+        # Preserve them, since CFITSIO refuses to overwrite an existing FITS file.
+        leftovers = [file for file in (raw_file, healpy_file) if file.exists()]
+        if leftovers:
+            backup_dir = Path(tempfile.mkdtemp(prefix="lfmap-recovery-", dir=lfmap_dir))
+            for file in leftovers:
+                file.rename(backup_dir / file.name)
+            print(f"Preserved incomplete-run files in {backup_dir}")
+
+        result = subprocess.run(["./LFmap"], cwd=lfmap_dir, capture_output=True, text=True)
+        print(result.stdout)
+        print(result.stderr)
+        result.check_returncode()
+        if not raw_file.is_file() or raw_file.stat().st_size == 0:
+            raise RuntimeError(f"LFmap did not produce {raw_file}")
+
+        fits2healpyFits(str(raw_file))
+        if not healpy_file.is_file() or healpy_file.stat().st_size == 0:
+            raise RuntimeError(f"FITS conversion did not produce {healpy_file}")
+
+        raw_dir.mkdir(exist_ok=True)
+        healpy_dir.mkdir(exist_ok=True)
+        raw_file.replace(raw_dir / raw_file.name)
+        healpy_file.replace(healpy_dir / healpy_file.name)
+        increaseLFmapConfigOutFrequency(fdelta)
+        current_frequency += delta
 
     return 0
 
