@@ -1,4 +1,7 @@
 import subprocess
+import re
+from decimal import Decimal
+from pathlib import Path
 import healpy as hp
 import numpy as np
 from astropy.wcs import WCS
@@ -25,69 +28,39 @@ def fits2healpyFits(fitFile):
     return None
 
 
-def setStartFrequency(startFrequency):
-    print(startFrequency)
-    fullCommand = (
-        "\
-    delta=1;\
-    frequency=`grep FINALFREQ "
-        + LFmapPath
-        + "LFmap.config | awk '{print $2}'`;\
-    echo $frequency;\
-    new_frequency="
-        + startFrequency
-        + ';\
-    echo $new_frequency;\
-    sed -i "s|$frequency|$new_frequency|" '
-        + LFmapPath
-        + "/LFmap.config;\
-    "
+def _update_config_value(key, transform):
+    """Change exactly one configuration value, leaving all other text intact."""
+    config_path = Path(LFmapPath) / "LFmap.config"
+    config = config_path.read_text()
+    pattern = re.compile(rf"^([ \t]*{re.escape(key)}[ \t]+)(\S+)", re.MULTILINE)
+    matches = list(pattern.finditer(config))
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one {key} entry in {config_path}")
+
+    match = matches[0]
+    old_value = match.group(2)
+    new_value = transform(old_value)
+    config_path.write_text(
+        config[:match.start(2)] + new_value + config[match.end(2):]
     )
-    result = subprocess.run(fullCommand, shell=True, capture_output=True)
-    finfo = result.stdout.decode().splitlines()
-    print("LFmap.config frequency changed from " + finfo[0] + " to " + finfo[1])
-    return None
+    print(f"LFmap.config {key} changed from {old_value} to {new_value}")
+
+
+def setStartFrequency(startFrequency):
+    _update_config_value(
+        "FINALFREQ", lambda _: format(Decimal(str(startFrequency)), "f")
+    )
 
 
 def increaseLFmapConfigOutFrequency(fdelta):
-    fullCommand = (
-        "\
-    delta=1;\
-    frequency=`grep FINALFREQ "
-        + LFmapPath
-        + "/LFmap.config | awk '{print $2}'`;\
-    echo $frequency;\
-    new_frequency=`echo \"$frequency + "
-        + str(fdelta)
-        + '" |bc`;\
-    echo $new_frequency;\
-    sed -i "s|$frequency|$new_frequency|" '
-        + LFmapPath
-        + "/LFmap.config;\
-    "
+    _update_config_value(
+        "FINALFREQ",
+        lambda old: format(Decimal(old) + Decimal(str(fdelta)), "f"),
     )
-    result = subprocess.run(fullCommand, shell=True, capture_output=True)
-    finfo = result.stdout.decode().splitlines()
-    print("LFmap.config frequency changed from " + finfo[0] + " to " + finfo[1])
-    return None
 
 
 def setOUTFORM():
-    fullCommand = (
-        '\
-    outformVar=`grep "OUTFORM" '
-        + LFmapPath
-        + "/LFmap.config |awk '{print$2}'`;\
-    echo Chaning OUTFORM from $outformVar to 4;\
-    sed -i \"s|OUTFORM $outformVar|OUTFORM 4|\" "
-        + LFmapPath
-        + "/LFmap.config;\
-    "
-    )
-    result = subprocess.run(fullCommand, shell=True, capture_output=True)
-    print(result.stdout.decode())
-    print(result.stderr.decode())
-    return None
+    _update_config_value("OUTFORM", lambda _: "4")
 
 
 def main(startFrequency="30.0", endFrequency="80.0", fdelta=0.1, path="pylfmap/LFmap/"):
