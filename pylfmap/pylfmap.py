@@ -211,5 +211,5 @@ class LFmap:
         path = self._map_path(key)
         print(f"[INFO] Outputing map at {key} MHz")
         return Rotator(coord=["C", "G"]).rotate_map_pixel(
-            hp.read_map(str(path), verbose=True)
+            hp.read_map(str(path))
         )
