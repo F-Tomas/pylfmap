@@ -17,7 +17,18 @@ Alternatively, clone the directory and run the setup.py:
         git clone https://github.com/F-Tomas/pylfmap
         python setup.py install
         
-During the installation, the original C++ LFmap will be downloaded, and on the first run, sky model data in the range from 30 to 80 MHz with 0.1 MHz spacing will be generated.
+Importing `pylfmap` does not download, compile or generate maps. On the first construction of `LFmap()` (or explicit call to `initialize()`), the original C LFmap model is downloaded and compiled if necessary, and missing sky maps from 30 to 80 MHz in 0.1 MHz steps are generated. Existing nonempty maps are reused.
+
+The first initialization requires Git, a C compiler and CFITSIO development headers and libraries. On Ubuntu, install `build-essential libcfitsio-dev pkg-config`, or use a Conda environment with `c-compiler` and `cfitsio`. The build honors `CC`, `CPPFLAGS`, `CFLAGS` and `LDFLAGS`, locates CFITSIO in the active environment or with pkg-config, and handles the original legacy C entry point without modifying the downloaded source. Compilation failures stop initialization immediately.
+
+```python
+from pylfmap import LFmap
+
+model = LFmap()
+sky = model.generate(60.0)
+```
+
+Map generation requires a writable package directory. The cache location remains unchanged from previous versions.
 
 ## Examples
 
