@@ -78,3 +78,41 @@ def test_build_patches_temporary_source(wrapper, tmp_path, monkeypatch):
     wrapper._build_lfmap(tmp_path)
     assert (tmp_path / "LFmap").is_file()
     assert (tmp_path / "LFmap.c").read_text() == "main () {}"
+
+
+def test_generate_missing_frequency_on_demand(wrapper, tmp_path, monkeypatch):
+    monkeypatch.setattr(wrapper, "initialize", lambda: None)
+    model = wrapper.LFmap()
+    calls = []
+
+    def fake_generate(**kwargs):
+        calls.append(kwargs["startFrequency"])
+        cache = tmp_path / "healpyFits"
+        cache.mkdir(exist_ok=True)
+        (cache / f"LFmap_{kwargs['startFrequency']}_healpy.fits").write_bytes(b"map")
+
+    monkeypatch.setattr(wrapper, "_ensure_executable", lambda: tmp_path)
+    monkeypatch.setattr(wrapper.LFmap_healpyFitsConvertorAndGenerator, "main", fake_generate)
+    monkeypatch.setattr(wrapper.hp, "read_map", lambda *args, **kwargs: "sky")
+
+    class FakeRotator:
+        def __init__(self, **kwargs):
+            pass
+
+        def rotate_map_pixel(self, sky):
+            return sky
+
+    monkeypatch.setattr(wrapper, "Rotator", FakeRotator)
+    assert model.generate(199.2) == "sky"
+    assert model.generate("199.20") == "sky"
+    model.ensure_frequencies([199.2, 80.1, 80.1])
+    assert calls == ["199.2", "80.1"]
+
+
+def test_missing_map_after_generation_raises(wrapper, tmp_path, monkeypatch):
+    monkeypatch.setattr(wrapper, "initialize", lambda: None)
+    monkeypatch.setattr(wrapper, "_ensure_executable", lambda: tmp_path)
+    monkeypatch.setattr(wrapper.LFmap_healpyFitsConvertorAndGenerator, "main",
+                        lambda **kwargs: None)
+    with pytest.raises(RuntimeError, match="did not generate"):
+        wrapper.LFmap().generate(120.0)
