@@ -147,18 +147,24 @@ def initialize():
         raise RuntimeError("LFmap initialization did not produce every default map.")
 
 
+def _frequency_key(frequency):
+    """Use the same 0.1 MHz naming convention as the C model."""
+    value = float(frequency)
+    if not np.isfinite(value):
+        raise ValueError("LFmap frequency must be finite")
+    return f"{value:.1f}"
+
+
 class LFmap:
     def __init__(self):
-        # Importing pylfmap is side-effect free. Preserve the default map
-        # grid when LFmap is actually instantiated.
+        # Preserve the default map grid when LFmap is first instantiated.
         initialize()
-        self._path = os.path.join(lfdir, hpfits_folder)
+        self._path = os.path.join(lfmap_abs_path, hpfits_folder)
         print("[INFO] Available frequencies are:")
         self.list_available_frequencies()
-        print(
-            "[INFO] To generate different ones use "
-            "LFmap.generate_new_frequencies(your new frequency)."
-        )
+
+    def _map_path(self, frequency):
+        return Path(self._path) / f"LFmap_{frequency}_healpy.fits"
 
     def list_available_frequencies(self):
         """List already converted maps."""
@@ -171,30 +177,39 @@ class LFmap:
         print(frequencies)
         return frequencies
 
-    def generate_new_frequencies(self, new_freq):
-        """Generate converted maps at a scalar or a sequence of frequencies."""
+    def ensure_frequencies(self, frequencies):
+        """Generate only missing maps for a scalar or sequence of MHz values."""
+        keys = dict.fromkeys(
+            _frequency_key(value) for value in np.atleast_1d(frequencies)
+        )
+        missing = [key for key in keys if not _map_exists(self._map_path(key))]
+        if not missing:
+            return
+
         directory = _ensure_executable()
-        frequencies = np.atleast_1d(new_freq)
-        for frequency in frequencies:
-            frequency = f"{float(frequency):.1f}"
-            print(f"[INFO] Generating new map at {frequency} MHz")
+        for key in missing:
+            # Recheck the cache before invoking the generator.
+            path = self._map_path(key)
+            if _map_exists(path):
+                continue
+            print(f"[INFO] Generating missing LFmap map at {key} MHz")
             LFmap_healpyFitsConvertorAndGenerator.main(
-                path=str(directory), startFrequency=frequency,
-                endFrequency=frequency, fdelta=0.1,
+                path=str(directory), startFrequency=key,
+                endFrequency=key, fdelta=0.1,
             )
-        print("updated...")
+            if not _map_exists(path):
+                raise RuntimeError(f"LFmap did not generate the required map: {path}")
+
+    def generate_new_frequencies(self, new_freq):
+        """Ensure requested maps exist, without regenerating cached maps."""
+        self.ensure_frequencies(new_freq)
 
     def generate(self, frequency):
-        """Return the chosen sky map in Galactic coordinates."""
-        if not isinstance(frequency, str):
-            frequency = f"{frequency:.1f}"
-        print(f"[INFO] Outputing map at {frequency} MHz")
-        path = Path(self._path) / f"LFmap_{frequency}_healpy.fits"
-        if _map_exists(path):
-            return Rotator(coord=["C", "G"]).rotate_map_pixel(
-                hp.read_map(str(path), verbose=True)
-            )
-        print(
-            f"[ERROR] Required frequency '{frequency}' does not exist! "
-            "Use LFmap.generate_new_frequencies() to generate it!"
+        """Return the chosen sky map, generating it if absent from the cache."""
+        key = _frequency_key(frequency)
+        self.ensure_frequencies(key)
+        path = self._map_path(key)
+        print(f"[INFO] Outputing map at {key} MHz")
+        return Rotator(coord=["C", "G"]).rotate_map_pixel(
+            hp.read_map(str(path), verbose=True)
         )
