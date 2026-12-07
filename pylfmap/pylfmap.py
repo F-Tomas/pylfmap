@@ -1,143 +1,200 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-#
-#  pylfmap.py
-
-# first check if the lfmap is downloaded and then check if it is converted to healpy
-# http://www.astro.umd.edu/~emilp/LFmap/LFmap_1.0.tar
+"""Python interface to LFmap with initialization on demand."""
 
 import os
+import re
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
+
 import numpy as np
-import importlib
 import healpy as hp
 from healpy.rotator import Rotator
-import wget
-from os.path import exists
-import subprocess
+
 from . import LFmap_healpyFitsConvertorAndGenerator
 
-
 hpfits_folder = "healpyFits"
-
-# this needs absolute path to the folder
 pylfmap_path = os.path.dirname(__file__)
-# path to various files and folders
 lfmap_abs_path = os.path.join(pylfmap_path, "LFmap/")
 lfdir = lfmap_abs_path
 
-# later for the shell
-cd_to_lfmap_folder = "cd " + lfmap_abs_path + "; "
+_UPSTREAM = "https://github.com/epolisensky/LFmap.git"
 
-# first check if LFmap was converted to healpy by checking if folder "healpyFits" exists
-# reverse order check: converted?->compiled?->downloaded?
-
-do_compile = False
-do_convert = False
 
 def clone_git_repo(repo_url, destination_folder):
-    try:
-        # Build the git clone command
-        command = ['git', 'clone', repo_url, destination_folder]
-        
-        # Execute the command
-        subprocess.run(command, check=True)
-        print(f"Repository cloned successfully into {destination_folder}")
-    except subprocess.CalledProcessError as e:
-        # Handle errors in the called git command
-        print(f"Error occurred while cloning the repository: {e}")
-
-if exists(os.path.join(lfdir, hpfits_folder)):
-    print("[INFO] LFmap: Import successful.")
-else:
-    print(
-        "[INFO] Folder contaning converted fits does not exists. First run? Checking whether LFmap was compiled..."
+    """Clone LFmap and propagate any download failure."""
+    subprocess.run(
+        ["git", "clone", repo_url, str(destination_folder)], check=True
     )
-    do_convert = True
-    if exists(os.path.join(lfdir, "LFmap")):
-        print("[INFO] LFmap was compiled, I will just do the conversion...")
-    else:
-        print("Not compiled! Checking whether it at least exits...")
-        do_compile = True
-        if exists(os.path.join(lfdir, "LFmap.c")):
-            print("[INFO] LFmap files should exists. I will compile and convert then.")
+
+
+def _cfitsio_flags():
+    """Find CFITSIO in the active environment or through pkg-config."""
+    prefix = Path(os.environ.get("CONDA_PREFIX") or sys.prefix)
+    if (prefix / "include" / "fitsio.h").is_file():
+        lib = prefix / "lib"
+        flags = ["-L" + str(lib)]
+        if sys.platform.startswith("linux") or sys.platform == "darwin":
+            flags.append("-Wl,-rpath," + str(lib))
+        return ["-I" + str(prefix / "include")], flags + ["-lcfitsio"]
+
+    if shutil.which("pkg-config"):
+        result = subprocess.run(
+            ["pkg-config", "--cflags", "--libs", "cfitsio"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            # Keep pkg-config's original linker flag order.
+            return [], shlex.split(result.stdout)
+
+    # Standard system compiler search paths and user-supplied flags.
+    return [], ["-lcfitsio"]
+
+
+def _build_lfmap(directory):
+    """Build the original model without modifying the upstream source files."""
+    compiler = shlex.split(os.environ.get("CC") or "cc")
+    cflags = shlex.split(os.environ.get("CPPFLAGS", ""))
+    cflags += shlex.split(os.environ.get("CFLAGS", ""))
+    ldflags = shlex.split(os.environ.get("LDFLAGS", ""))
+    includes, libraries = _cfitsio_flags()
+
+    source = (directory / "LFmap.c").read_text()
+    # The 2007 source uses implicit int, rejected by current GCC.
+    source = re.sub(
+        r"(?m)^([ \t]*)main[ \t]*\([ \t]*(?:void[ \t]*)?\)",
+        r"\1int main(void)", source, count=1,
+    )
+
+    with tempfile.TemporaryDirectory(prefix=".lfmap-build-", dir=directory) as work:
+        work = Path(work)
+        patched_source = work / "LFmap.c"
+        patched_source.write_text(source)
+        executable = work / "LFmap"
+        command = (
+            compiler + cflags + ["-std=gnu17", "-I" + str(directory)]
+            + includes
+            + [str(patched_source), str(directory / "UtilLFmap.c")]
+            + ldflags + ["-o", str(executable)] + libraries + ["-lm"]
+        )
+        print("[INFO] Compiling LFmap...")
+        try:
+            subprocess.run(command, cwd=directory, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise RuntimeError(
+                "LFmap compilation failed. Install a C compiler and the "
+                "CFITSIO development library, or check the compiler output above."
+            ) from error
+
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise RuntimeError("The compiler did not produce an executable LFmap.")
+        executable.replace(directory / "LFmap")
+
+
+def _ensure_executable():
+    directory = Path(lfmap_abs_path).resolve()
+    executable = directory / "LFmap"
+    if executable.is_file() and os.access(executable, os.X_OK):
+        return directory
+
+    if not (directory / "LFmap.c").is_file():
+        print("[INFO] Downloading LFmap...")
+        clone_git_repo(_UPSTREAM, directory)
+
+    _build_lfmap(directory)
+    return directory
+
+
+def _map_exists(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _missing_default_ranges(directory):
+    """Return contiguous missing intervals on the original 0.1 MHz grid."""
+    cache = directory / hpfits_folder
+    missing = [
+        tick for tick in range(300, 801)
+        if not _map_exists(cache / f"LFmap_{tick / 10:.1f}_healpy.fits")
+    ]
+    if not missing:
+        return
+    start = end = missing[0]
+    for tick in missing[1:]:
+        if tick == end + 1:
+            end = tick
         else:
-            print(
-                "[INFO] LFmap folder does not exists. I will clone the repo, compile and convert."
-            )
-            clone_git_repo('https://github.com/epolisensky/LFmap.git', lfmap_abs_path)
+            yield f"{start / 10:.1f}", f"{end / 10:.1f}"
+            start = end = tick
+    yield f"{start / 10:.1f}", f"{end / 10:.1f}"
 
-if do_compile == True:
-    # subprocess.Popen(["make"], stdout=subprocess.PIPE, cwd=lfdir)
-    result = subprocess.run(
-        cd_to_lfmap_folder + "make", shell=True, capture_output=True
-    )
-    print(result.stdout.decode())
-    print(result.stderr.decode())
 
-if do_convert == True:
-    print("[INFO] Generating and converting maps from 30 to 80 MHz in 0.1 MHz steps.")
-    LFmap_healpyFitsConvertorAndGenerator.main(
-        path=lfmap_abs_path,
-        startFrequency="30.0",
-        endFrequency="80.0",
-        fdelta=0.1,
-    )
-    print(
-        "[INFO] pylfmap was initialized with frequencies 30-80 MHz with step of 0.1 MHz. You can generate later your custom ranges and values."
-    )
+def initialize():
+    """Prepare the default 30–80 MHz maps, resuming incomplete caches."""
+    directory = Path(lfmap_abs_path).resolve()
+    missing = list(_missing_default_ranges(directory))
+    if not missing:
+        return
+
+    directory = _ensure_executable()
+    for start, end in missing:
+        LFmap_healpyFitsConvertorAndGenerator.main(
+            path=str(directory), startFrequency=start,
+            endFrequency=end, fdelta=0.1,
+        )
+    if list(_missing_default_ranges(directory)):
+        raise RuntimeError("LFmap initialization did not produce every default map.")
+
 
 class LFmap:
     def __init__(self):
+        # Importing pylfmap is side-effect free. Preserve the default map
+        # grid when LFmap is actually instantiated.
+        initialize()
         self._path = os.path.join(lfdir, hpfits_folder)
         print("[INFO] Available frequencies are:")
-        print(self.list_available_frequencies())
+        self.list_available_frequencies()
         print(
-            "[INFO] To generate different ones use LFmap.generate_new_frequencies(your new frequency)."
+            "[INFO] To generate different ones use "
+            "LFmap.generate_new_frequencies(your new frequency)."
         )
 
     def list_available_frequencies(self):
-        """Lists all already converted maps."""
-        flist = [
-            f.strip("LFmap_").strip("_healpy.fits")
-            for f in os.listdir(lfdir + "/healpyFits/")
+        """List already converted maps."""
+        frequencies = [
+            file.name[len("LFmap_"):-len("_healpy.fits")]
+            for file in Path(self._path).glob("LFmap_*_healpy.fits")
+            if _map_exists(file)
         ]
-        flist.sort()
-        print(flist)
+        frequencies.sort(key=float)
+        print(frequencies)
+        return frequencies
 
     def generate_new_frequencies(self, new_freq):
-        """Use to generate new frequencies, input variable is list or a float."""
-        # if list
-        if isinstance(new_freq, list) or isinstance(new_freq, np.ndarray):
-            for f in new_freq:
-                f = "{:.1f}".format(f)
-                print("[INFO] Generating new map at {} MHz".format(f))
-                LFmap_healpyFitsConvertorAndGenerator.main(
-                    path=lfmap_abs_path, startFrequency=f, endFrequency=f, fdelta=0.1
-                )
-        else:
-            new_freq = "{:.1f}".format(new_freq)
-            print("[INFO] Generating new map at {} MHz".format(new_freq))
+        """Generate converted maps at a scalar or a sequence of frequencies."""
+        directory = _ensure_executable()
+        frequencies = np.atleast_1d(new_freq)
+        for frequency in frequencies:
+            frequency = f"{float(frequency):.1f}"
+            print(f"[INFO] Generating new map at {frequency} MHz")
             LFmap_healpyFitsConvertorAndGenerator.main(
-                path=lfmap_abs_path,
-                startFrequency=new_freq,
-                endFrequency=new_freq,
-                fdelta=0.1,
+                path=str(directory), startFrequency=frequency,
+                endFrequency=frequency, fdelta=0.1,
             )
-        # if single value
         print("updated...")
 
     def generate(self, frequency):
-        """Generate map at the choosen frequency."""
+        """Return the chosen sky map in Galactic coordinates."""
         if not isinstance(frequency, str):
-            frequency = "{:.1f}".format(frequency)
-        print("[INFO] Outputing map at {} MHz".format(frequency))
-        path_to_fit_file = self._path + "/LFmap_" + str(frequency) + "_healpy.fits"
-        if exists(path_to_fit_file):
-            return hp.rotator.Rotator.rotate_map_pixel(Rotator(coord=["C", "G"]), hp.read_map(path_to_fit_file, verbose=True))
-        else:
-            print(
-                "[ERROR] Required frequency '{}' does not exists! Use function LFmap.generate_new_frequencies() to generate it!".format(
-                    frequency
-                )
+            frequency = f"{frequency:.1f}"
+        print(f"[INFO] Outputing map at {frequency} MHz")
+        path = Path(self._path) / f"LFmap_{frequency}_healpy.fits"
+        if _map_exists(path):
+            return Rotator(coord=["C", "G"]).rotate_map_pixel(
+                hp.read_map(str(path), verbose=True)
             )
+        print(
+            f"[ERROR] Required frequency '{frequency}' does not exist! "
+            "Use LFmap.generate_new_frequencies() to generate it!"
+        )
