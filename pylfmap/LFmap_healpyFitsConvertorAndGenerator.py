@@ -16,7 +16,20 @@ def fits2healpyFits(fitFile):
     x = np.arange(hdu.header["CRVAL1"], hdu.header["NAXIS1"])
     y = np.arange(hdu.header["CRVAL2"], hdu.header["NAXIS2"])
     X, Y = np.meshgrid(x, y)
-    w = WCS(hdu.header)
+    # Normalize legacy zero-padded CD matrix keywords on a header copy.
+    # Preserve the numerical values and leave the original FITS file untouched.
+    header = hdu.header.copy()
+    for keyword in list(header):
+        match = re.fullmatch(r"CD(\d{3})(\d{3})", keyword)
+        if match:
+            modern = f"CD{int(match.group(1))}_{int(match.group(2))}"
+            if modern in header and header[modern] != header[keyword]:
+                raise ValueError(f"Conflicting WCS keywords: {keyword} and {modern}")
+            if modern not in header:
+                header.rename_keyword(keyword, modern)
+            else:
+                del header[keyword]
+    w = WCS(header)
     ra, dec = w.wcs_pix2world(X, Y, 0)
     ra = ra * hdu.header["CDELT1"]
     dec = dec * hdu.header["CDELT2"]
@@ -24,7 +37,7 @@ def fits2healpyFits(fitFile):
     m = np.zeros(hp.nside2npix(nside))
     m[pixel_indices] = hdu.data
     healpyFile = (fitFile).split(".fits")[0] + "_healpy.fits"
-    hp.write_map(healpyFile, m, coord="Celestial", overwrite=True)
+    hp.write_map(healpyFile, m, coord="Celestial", overwrite=True, dtype=m.dtype)
     print("File converted to " + healpyFile)
     return None
 
